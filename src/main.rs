@@ -154,6 +154,18 @@ fn op_fsWriteFile(#[string] path: &str, #[string] content: &str) -> String {
     serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"type":"error","error":"{}"}}"#, e))
 }
 
+/// Host function: remove a file
+/// Returns JSON: { type: "ok", value: null } or { type: "error", error: "message" }
+#[op2]
+#[string]
+fn op_fsRemoveFile(#[string] path: &str) -> String {
+    let result: FsResult<()> = match fs::remove_file(path) {
+        Ok(()) => FsResult::Ok { value: () },
+        Err(e) => FsResult::Err { error: format!("removeFile failed: {}", e) },
+    };
+    serde_json::to_string(&result).unwrap_or_else(|e| format!(r#"{{"type":"error","error":"{}"}}"#, e))
+}
+
 /// Host function: write binary content (base64 encoded) to a file
 /// Returns JSON: { type: "ok", value: null } or { type: "error", error: "message" }
 #[op2]
@@ -798,6 +810,13 @@ fn op_processKill(process_id: u32, #[string] signal: &str) -> Result<(), JsError
     Ok(())
 }
 
+/// Host function: read process environment variable by name
+#[op2]
+#[string]
+fn op_processEnv(#[string] name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
 /// Convert signal number to name
 #[cfg(unix)]
 fn signal_name(signal: i32) -> String {
@@ -1227,12 +1246,13 @@ fn main() -> Result<(), AnyError> {
     }
     
     if args.len() < 2 {
-        eprintln!("Usage: funee [--emit] [--reload] [--version] <file.ts>");
+        eprintln!("Usage: funee [--emit] [--reload] [--version] [--replacements <file.ts>] <file.ts>");
         eprintln!("");
         eprintln!("Options:");
         eprintln!("  --emit    Print bundled JavaScript instead of executing");
         eprintln!("  --reload  Bypass HTTP cache and fetch fresh from network");
         eprintln!("  --version Print funee version and exit");
+        eprintln!("  --replacements <file.ts> Load replacement tuples before executing");
         eprintln!("");
         eprintln!("Runs the default export function from the given TypeScript file.");
         std::process::exit(1);
@@ -1241,11 +1261,42 @@ fn main() -> Result<(), AnyError> {
     // Parse args
     let emit_only = args.contains(&"--emit".to_string());
     let force_reload = args.contains(&"--reload".to_string());
-    let file_path = args.iter()
-        .skip(1)
-        .find(|arg| !arg.starts_with("--"))
-        .expect("No file path provided");
-    let absolute_path = if Path::new(file_path).is_absolute() {
+    let mut replacement_paths: Vec<String> = Vec::new();
+    let mut file_path: Option<String> = None;
+    let mut arg_index = 1;
+    while arg_index < args.len() {
+        match args[arg_index].as_str() {
+            "--emit" | "--reload" | "--version" => {
+                arg_index += 1;
+            }
+            "--replacements" => {
+                arg_index += 1;
+                let replacement_path = args
+                    .get(arg_index)
+                    .cloned()
+                    .expect("--replacements requires a file path");
+                replacement_paths.push(if Path::new(&replacement_path).is_absolute() {
+                    replacement_path
+                } else {
+                    env::current_dir()?
+                        .join(replacement_path)
+                        .to_string_lossy()
+                        .to_string()
+                });
+                arg_index += 1;
+            }
+            value if value.starts_with("--") => {
+                eprintln!("Unknown option: {}", value);
+                std::process::exit(1);
+            }
+            value => {
+                file_path = Some(value.to_string());
+                arg_index += 1;
+            }
+        }
+    }
+    let file_path = file_path.expect("No file path provided");
+    let absolute_path = if Path::new(&file_path).is_absolute() {
         file_path.clone()
     } else {
         env::current_dir()?
@@ -1311,6 +1362,13 @@ fn main() -> Result<(), AnyError> {
                 uri: "funee".to_string(),
             },
             op_fsWriteFile(),
+        ),
+        (
+            FuneeIdentifier {
+                name: "fsRemoveFile".to_string(),
+                uri: "funee".to_string(),
+            },
+            op_fsRemoveFile(),
         ),
         (
             FuneeIdentifier {
@@ -1509,6 +1567,13 @@ fn main() -> Result<(), AnyError> {
             },
             op_processKill(),
         ),
+        (
+            FuneeIdentifier {
+                name: "processEnv".to_string(),
+                uri: "funee:internal".to_string(),
+            },
+            op_processEnv(),
+        ),
     ]);
     
     // Locate funee-lib relative to the executable or use FUNEE_LIB_PATH env var
@@ -1554,6 +1619,7 @@ fn main() -> Result<(), AnyError> {
         scope: absolute_path,
         host_functions,
         funee_lib_path,
+        replacement_paths,
         file_loader: Box::new(http_loader::HttpFileLoader::with_force_reload(force_reload)?),
     };
     
